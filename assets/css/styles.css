@@ -411,6 +411,7 @@ img { max-width: 100%; display: block; }
   border: 1px solid var(--line);
 }
 
+.scan-reader video { display: block; width: 100%; height: auto; }
 .scan-actions { display: flex; justify-content: center; gap: .9rem; flex-wrap: wrap; }
 
 .scan-status {

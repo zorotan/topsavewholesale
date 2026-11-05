@@ -9,14 +9,16 @@
     startBtn: document.getElementById('scanStartBtn'),
     stopBtn: document.getElementById('scanStopBtn'),
     reader: document.getElementById('reader'),
+    video: document.getElementById('scanVideo'),
     status: document.getElementById('scanStatus'),
     result: document.getElementById('scanResult'),
     manualForm: document.getElementById('manualForm'),
     manualInput: document.getElementById('manualInput')
   };
 
-  var html5Qr = null;
+  var stream = null;
   var scanning = false;
+  var canvas = document.createElement('canvas');
 
   function normalize(code) {
     // Leading zeros dropped so UPC-A (12) and EAN-13 (0 + 12) forms of one barcode match.
@@ -25,7 +27,7 @@
 
   function loadData() {
     if (byCode) return Promise.resolve(byCode);
-    return fetch(DATA_URL)
+    return fetch(DATA_URL, { cache: 'no-cache' })
       .then(function (r) {
         if (!r.ok) throw new Error('failed to load product data');
         return r.json();
@@ -98,20 +100,48 @@
   }
 
   function stopScanning() {
-    if (html5Qr && scanning) {
-      html5Qr.stop().then(function () {
-        html5Qr.clear();
-      }).catch(function () {});
-    }
     scanning = false;
+    if (stream) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      stream = null;
+    }
+    if (els.video) els.video.srcObject = null;
     if (els.reader) els.reader.hidden = true;
     if (els.startBtn) els.startBtn.hidden = false;
     if (els.stopBtn) els.stopBtn.hidden = true;
   }
 
+  // zxing-wasm reads QR and 1D barcodes; the decoder bundled with html5-qrcode
+  // failed on some valid QR codes (e.g. "SCALE-HK-8003").
+  function decodeLoop() {
+    if (!scanning) return;
+    var v = els.video;
+    if (v.videoWidth) {
+      var scale = Math.min(1, 1280 / v.videoWidth);
+      canvas.width = Math.round(v.videoWidth * scale);
+      canvas.height = Math.round(v.videoHeight * scale);
+      var ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      ZXingWASM.readBarcodes(ctx.getImageData(0, 0, canvas.width, canvas.height), {
+        tryHarder: true,
+        maxNumberOfSymbols: 1
+      }).then(function (found) {
+        if (!scanning) return;
+        if (found.length) {
+          stopScanning();
+          lookup(found[0].text);
+        } else {
+          setTimeout(decodeLoop, 100);
+        }
+      }).catch(function () { setTimeout(decodeLoop, 300); });
+    } else {
+      setTimeout(decodeLoop, 100);
+    }
+  }
+
   function startScanning() {
-    if (typeof Html5Qrcode === 'undefined') {
-      setStatus('Camera scanner failed to load. Use manual entry below.');
+    if (typeof ZXingWASM === 'undefined') {
+      setStatus('Scanner failed to load. Check your connection, or use manual entry below.');
       return;
     }
 
@@ -120,33 +150,20 @@
     els.stopBtn.hidden = false;
     setStatus('Starting camera...');
 
-    html5Qr = new Html5Qrcode('reader', { verbose: false });
-    // A low-res default camera stream is often too soft to resolve the fine
-    // bars of a dense 1D barcode (EAN/UPC) — ask for a sharper feed.
-    var config = {
-      fps: 10,
-      qrbox: { width: 280, height: 160 },
-      videoConstraints: {
-        facingMode: 'environment',
+    navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: 'environment' },
         width: { ideal: 1920 },
         height: { ideal: 1080 }
       }
-    };
-
-    html5Qr.start(
-      { facingMode: 'environment' },
-      config,
-      function onScanSuccess(decodedText) {
-        // Stop right away so a held-up product isn't re-scanned every frame.
-        stopScanning();
-        lookup(decodedText);
-      },
-      function onScanFailure() {
-        /* fires continuously while no code is in frame — expected, ignore */
-      }
-    ).then(function () {
+    }).then(function (s) {
+      stream = s;
+      els.video.srcObject = s;
+      return els.video.play();
+    }).then(function () {
       scanning = true;
       setStatus('Point your camera at a barcode or QR code.');
+      decodeLoop();
     }).catch(function () {
       setStatus('Could not access the camera. Check camera permission, or use manual entry below.');
       stopScanning();
