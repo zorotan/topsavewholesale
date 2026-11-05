@@ -66,39 +66,64 @@ def load_row_to_media(zf: zipfile.ZipFile) -> dict[int, bytes]:
     return row_to_bytes
 
 
-def extract_row_fields(row_values: tuple) -> dict | None:
-    """Pull item_code/description/price1/price2/barcode out of one data row."""
-    if not row_values or not row_values[0]:
-        return None
-    item_code = str(row_values[0]).strip()
-    if not ITEM_CODE_RE.match(item_code):
-        return None
+def read_items(ws) -> list[dict]:
+    """Group sheet rows into one block per item code and read its fields.
 
-    remaining = [(i, v) for i, v in enumerate(row_values) if i > 0 and v not in (None, "")]
+    POS exports vary: an item may sit on one row or two (code+barcode on the
+    first, description+prices on the second), and the data columns sit a
+    column or two off their header cell. So each cell is assigned to whichever
+    header column it is nearest to, restricted to fields that fit its type.
+    """
+    rows = list(enumerate(ws.iter_rows(values_only=True), start=1))
 
-    description = None
-    prices: list[float] = []
-    barcode = None
-    for i, v in remaining:
-        if description is None and isinstance(v, str):
-            description = v.strip()
+    cols: dict[str, int] = {}
+    for _, vals in rows:
+        if vals and vals[0] == "Item Code":
+            cols = {v.strip(): i for i, v in enumerate(vals) if isinstance(v, str)}
+            break
+    if not cols:
+        raise SystemExit("Header row ('Item Code' ...) not found in the sheet.")
+
+    text_fields = [n for n in ("Description", "Barcode", "Type") if n in cols]
+    num_fields = [n for n in ("Price1", "Price2", "Barcode") if n in cols]
+
+    blocks: list[dict] = []
+    current = None
+    for row_no, vals in rows:
+        first = vals[0] if vals else None
+        if first not in (None, ""):
+            code = str(first).strip()
+            if ITEM_CODE_RE.match(code):
+                current = {"itemCode": code, "row": row_no, "cells": []}
+                blocks.append(current)
+            else:
+                current = None
+        if current is None:
             continue
-        if len(prices) < 2 and isinstance(v, (int, float)):
-            prices.append(float(v))
+        for i, v in enumerate(vals):
+            if i > 0 and v not in (None, ""):
+                current["cells"].append((i, v))
+
+    items = []
+    for n, b in enumerate(blocks):
+        rec = {"description": None, "price1": None, "price2": None, "barcode": None}
+        for i, v in b["cells"]:
+            if isinstance(v, str):
+                field = min(text_fields, key=lambda f: abs(cols[f] - i))
+                v = v.strip()
+            else:
+                field = min(num_fields, key=lambda f: abs(cols[f] - i))
+            if field == "Description":
+                rec["description"] = v
+            elif field == "Barcode":
+                rec["barcode"] = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+            elif field in ("Price1", "Price2"):
+                rec[field.lower()] = float(v)
+        if rec["description"] is None:
             continue
-        # anything left over (string or number) after description+2 prices
-        barcode = str(v).strip()
-
-    if description is None:
-        return None
-
-    return {
-        "itemCode": item_code,
-        "description": description,
-        "price1": prices[0] if len(prices) > 0 else None,
-        "price2": prices[1] if len(prices) > 1 else None,
-        "barcode": barcode,
-    }
+        end_row = blocks[n + 1]["row"] if n + 1 < len(blocks) else float("inf")
+        items.append({"itemCode": b["itemCode"], **rec, "row": b["row"], "end_row": end_row})
+    return items
 
 
 def save_photo(item_code: str, raw_bytes: bytes) -> str | None:
@@ -129,21 +154,21 @@ def main(xlsx_path: str) -> None:
     missing_image = 0
     with_barcode = 0
 
-    for row in ws.iter_rows(min_row=1, values_only=False):
-        values = tuple(c.value for c in row)
-        fields = extract_row_fields(values)
-        if fields is None:
-            continue
-
-        row_index_0based = row[0].row - 1
-        raw_bytes = row_to_media.get(row_index_0based)
-        image_path = save_photo(fields["itemCode"], raw_bytes) if raw_bytes else None
+    anchors = sorted(row_to_media)
+    for item in read_items(ws):
+        # photo anchors are 0-based rows; the photo belongs to the block it falls in
+        anchor = next((a for a in anchors if item["row"] <= a + 1 < item["end_row"]), None)
+        raw_bytes = row_to_media.get(anchor)
+        image_path = save_photo(item["itemCode"], raw_bytes) if raw_bytes else None
         if image_path is None:
             missing_image += 1
-        if fields["barcode"]:
+        if item["barcode"]:
             with_barcode += 1
-
-        products.append({**fields, "image": image_path})
+        products.append({
+            "itemCode": item["itemCode"], "description": item["description"],
+            "price1": item["price1"], "price2": item["price2"],
+            "barcode": item["barcode"], "image": image_path,
+        })
 
     with open(DATA_PATH, "w", encoding="utf-8") as f:
         json.dump(products, f, ensure_ascii=False, separators=(",", ":"))

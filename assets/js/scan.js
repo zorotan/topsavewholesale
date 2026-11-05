@@ -19,7 +19,8 @@
   var scanning = false;
 
   function normalize(code) {
-    return String(code || '').trim().toUpperCase();
+    // Leading zeros dropped so UPC-A (12) and EAN-13 (0 + 12) forms of one barcode match.
+    return String(code || '').trim().toUpperCase().replace(/^0+(?=\d)/, '');
   }
 
   function loadData() {
